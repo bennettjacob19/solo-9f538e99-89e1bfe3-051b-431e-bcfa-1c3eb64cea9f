@@ -27,6 +27,28 @@ from .drill import (
 from .probe import LOOPBACK, UdpProbeNetwork
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(0, value)
+
+
 # ---------------------------------------------------------------------------
 # Request models (all visible in /docs)
 # ---------------------------------------------------------------------------
@@ -79,7 +101,9 @@ class DrillApp:
     def __init__(self, drill: Optional[Drill] = None, network: Optional[UdpProbeNetwork] = None) -> None:
         self.drill = drill or Drill(ManualClock())
         self.network = network or UdpProbeNetwork(
-            enabled=os.environ.get("PROBE_UDP_ENABLED", "1") != "0"
+            enabled=os.environ.get("PROBE_UDP_ENABLED", "1") != "0",
+            receipt_timeout=_env_float("PROBE_RECEIPT_TIMEOUT", 0.25),
+            max_inflight=_env_int("PROBE_MAX_INFLIGHT", 0),
         )
 
     def start(self) -> None:
@@ -90,8 +114,15 @@ class DrillApp:
         self.network.stop()
 
     def reset(self) -> None:
+        enabled, timeout, cap = (
+            self.network.enabled,
+            self.network.receipt_timeout,
+            self.network.max_inflight,
+        )
         self.network.stop()
-        self.network = UdpProbeNetwork(enabled=self.network.enabled)
+        self.network = UdpProbeNetwork(
+            enabled=enabled, receipt_timeout=timeout, max_inflight=cap
+        )
         self.drill = Drill(ManualClock())
 
 
@@ -135,6 +166,7 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
 
     def neighbour_summary(nb) -> dict:
         st = app_state()
+        ep = st.network.endpoint_for(nb.name)
         return {
             "name": nb.name,
             "address": nb.address,
@@ -149,10 +181,9 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
                 else None
             ),
             "route_count": len(nb.routes),
+            "udp_paused": ep.paused if ep is not None else False,
             "udp_endpoint": (
-                f"{LOOPBACK}:{st.network.endpoint_for(nb.name).port}"
-                if st.network.endpoint_for(nb.name) is not None
-                else None
+                f"{LOOPBACK}:{ep.port}" if ep is not None else None
             ),
         }
 
@@ -352,7 +383,7 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
     # -----------------------------------------------------------------
 
     @app.post("/probe", tags=["probe"], summary="Select a route and send a local UDP probe")
-    def probe(payload: ProbeIn) -> JSONResponse:
+    async def probe(payload: ProbeIn) -> JSONResponse:
         st = app_state()
         try:
             plan = plan_probe(payload.destination, st.drill.select)
@@ -373,12 +404,31 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
                 },
             )
         route = plan["route"]
-        udp = st.network.send(
+        # Awaited without blocking the event loop: many probes waiting on a
+        # receipt (e.g. a paused primary) cannot stall /clock/advance or
+        # probes toward another neighbour.
+        udp = await st.network.send(
             neighbour=route.neighbour,
             destination=plan["destination"],
             next_hop=route.next_hop,
             prefix=route.prefix,
         )
+        if udp.get("busy"):
+            # Rejected before any datagram was sent.
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "destination": plan["destination"],
+                    "sent": False,
+                    "reason": "busy",
+                    "detail": udp["error"],
+                    "selected_neighbour": route.neighbour,
+                    "next_hop": route.next_hop,
+                    "max_inflight": st.network.max_inflight,
+                    "probe_id": udp["probe_id"],
+                    "udp": udp,
+                },
+            )
         return JSONResponse(
             status_code=200,
             content={
@@ -393,12 +443,74 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
                 "used_stale_route": route.stale,
                 "received_neighbour": udp["received_by"],
                 "received": udp["received"],
+                "late": udp["late"],
                 "udp_target": udp["target"],
                 "udp_mode": udp["mode"],
                 "probe_id": udp["probe_id"],
+                "probe_seq": udp["probe_seq"],
                 "udp": udp,
             },
         )
+
+    @app.post(
+        "/neighbours/{name}/udp/pause",
+        tags=["probe"],
+        summary="Pause reading UDP probe datagrams at one neighbour's endpoint",
+    )
+    def pause_udp(name: str) -> dict:
+        """Stop consuming datagrams at the neighbour endpoint.
+
+        Probes already delivered stay queued in the socket receive buffer;
+        probes sent while paused time out on their own receipt deadline but
+        are observed (and marked ``late``) once reading is resumed.
+        """
+        st = app_state()
+        if not st.network.enabled:
+            raise HTTPException(status_code=409, detail="UDP probing is disabled")
+        if name not in st.drill.neighbours:
+            raise HTTPException(status_code=404, detail=f"neighbour {name!r} is not configured")
+        ep = st.network.pause(name)
+        if ep is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"no UDP endpoint registered for neighbour {name!r}",
+            )
+        st.drill._event(  # noqa: SLF001 - same service layer
+            "udp-paused", f"UDP endpoint paused; probe receipts will be late", name
+        )
+        return {
+            "neighbour": name,
+            "paused": True,
+            "udp_endpoint": f"{ep.bind_address}:{ep.port}",
+            "note": "datagrams remain queued and are marked late when reading resumes",
+        }
+
+    @app.post(
+        "/neighbours/{name}/udp/resume",
+        tags=["probe"],
+        summary="Resume reading UDP probe datagrams at one neighbour's endpoint",
+    )
+    def resume_udp(name: str) -> dict:
+        """Resume consuming datagrams; buffered ones become late receipts."""
+        st = app_state()
+        if not st.network.enabled:
+            raise HTTPException(status_code=409, detail="UDP probing is disabled")
+        if name not in st.drill.neighbours:
+            raise HTTPException(status_code=404, detail=f"neighbour {name!r} is not configured")
+        ep = st.network.resume(name)
+        if ep is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"no UDP endpoint registered for neighbour {name!r}",
+            )
+        st.drill._event(  # noqa: SLF001 - same service layer
+            "udp-resumed", "UDP endpoint resumed; queued datagrams read as late receipts", name
+        )
+        return {
+            "neighbour": name,
+            "paused": False,
+            "udp_endpoint": f"{ep.bind_address}:{ep.port}",
+        }
 
     @app.get("/receipts", tags=["probe"], summary="UDP probes observed at each neighbour endpoint")
     def receipts(limit: int = Query(50, ge=1, le=500)) -> dict:

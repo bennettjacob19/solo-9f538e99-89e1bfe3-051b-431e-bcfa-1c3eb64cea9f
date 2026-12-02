@@ -14,8 +14,10 @@ Drives the whole drill over HTTP and prints PASS/FAIL per check:
 Usage: python3 scripts/rehearse.py [base_url]   (default http://127.0.0.1:8000)
 """
 
+import concurrent.futures
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -187,6 +189,95 @@ def main():
 
     code, _ = call("GET", "/docs")
     check("/docs available", code == 200, f"HTTP {code}")
+
+    # ------------------------------------------------------------------
+    # 8. Primary stops acknowledging: pause its UDP endpoint, end the
+    #    grace while the original probe waits, re-probe onto the backup,
+    #    resume and confirm late receipts keep the original timeout result.
+    # ------------------------------------------------------------------
+    announce("primary", "10.10.0.0/16", "127.0.0.1")
+    code, r = call("POST", "/neighbours/primary/restart", params="grace_seconds=30")
+    check("restart for switchover drill", code == 200 and r["neighbour"]["restarting"],
+          f"session=v{r['neighbour']['session']}")
+
+    code, r = call("POST", "/neighbours/primary/udp/pause")
+    check("pause primary UDP endpoint", code == 200 and r["paused"] is True, r)
+    eps = call("GET", "/health")[1]["udp"]["endpoints"]
+    check("health shows primary endpoint paused",
+          next(e for e in eps if e["name"] == "primary")["paused"] is True, eps)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        first_future = pool.submit(lambda: probe("10.10.4.5"))
+        time.sleep(0.4)  # datagram sent; receipt wait is now pending
+
+        code, adv = call("POST", "/clock/advance", {"seconds": 31})
+        check("clock advance ends grace while probe waits",
+              code == 200 and adv["expired"] and adv["expired"][0]["neighbour"] == "primary",
+              f"expired={adv['expired']} clock={adv['clock']}")
+
+        first = first_future.result()
+    check("original probe keeps timeout verdict",
+          first["sent"] is True and first["received"] is False and first["selected_neighbour"] == "primary",
+          f"sent={first['sent']} received={first['received']} selected={first['selected_neighbour']}")
+
+    second = probe("10.10.4.5")
+    check("re-probe after grace lands on backup",
+          second["sent"] and second["received"] and second["selected_neighbour"] == "backup"
+          and second["received_neighbour"] == "backup",
+          f"selected={second['selected_neighbour']} received_by={second['received_neighbour']}")
+
+    call("POST", "/neighbours/primary/udp/resume")
+    time.sleep(0.6)
+    code, receipts = call("GET", "/receipts", params="limit=200")
+    by_id = {r["probe_id"]: r for r in receipts["receipts"]}
+    late = by_id.get(first["probe_id"])
+    check("late original receipt visible in /receipts",
+          late is not None and late["late"] is True and late["received_by"] == "primary",
+          late)
+    fresh = by_id.get(second["probe_id"])
+    check("backup receipt is not late",
+          fresh is not None and fresh["late"] is False and fresh["received_by"] == "backup",
+          fresh)
+    check("probe sequence numbers increase",
+          second["probe_seq"] > first["probe_seq"],
+          f"first_seq={first['probe_seq']} second_seq={second['probe_seq']}")
+
+    # A normal probe after resume works again.
+    p = probe("10.20.1.1")
+    check("probe works normally after resume",
+          p["sent"] and p["received"] and p["late"] is False,
+          f"received_by={p['received_neighbour']} late={p['late']}")
+
+    # ------------------------------------------------------------------
+    # 9. Optional in-flight cap: only exercised when the server was started
+    #    with PROBE_MAX_INFLIGHT > 0 (docker-compose sets one).
+    # ------------------------------------------------------------------
+    health = call("GET", "/health")[1]["udp"]
+    cap = health.get("max_inflight", 0)
+    if cap:
+        # Step 8's grace expiry removed the primary's route; re-announce so
+        # probes below actually select the primary path.
+        announce("primary", "10.10.0.0/16", "127.0.0.1")
+        call("POST", "/neighbours/primary/udp/pause")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=cap + 2) as pool:
+            holders = [
+                pool.submit(lambda: probe("10.10.4.5")) for _ in range(cap)
+            ]
+            time.sleep(0.4)
+            code, busy = call("POST", "/probe", {"destination": "10.10.4.5"})
+            check("excess probe rejected as busy before sending",
+                  code == 503 and busy["reason"] == "busy" and busy["sent"] is False,
+                  f"HTTP {code} {busy.get('detail')}")
+            backup = probe("10.20.1.1")
+            check("backup path stays open while primary slots are full",
+                  backup["sent"] and backup["received_neighbour"] == "backup",
+                  f"selected={backup['selected_neighbour']}")
+            for fut in holders:
+                fut.result()
+        call("POST", "/neighbours/primary/udp/resume")
+        time.sleep(0.6)
+    else:
+        print("[SKIP] in-flight cap checks: PROBE_MAX_INFLIGHT is 0 (unlimited)")
 
     print()
     if FAILURES:

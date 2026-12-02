@@ -8,6 +8,13 @@ services:
       - "8000:8000"
     environment:
       PROBE_UDP_ENABLED: "1"
+      # Per-probe receipt wait in seconds; a paused/unresponsive neighbour
+      # no longer blocks the event loop while probes wait this long.
+      PROBE_RECEIPT_TIMEOUT: "0.5"
+      # Max simultaneously in-flight probes per neighbour (0 = unlimited).
+      # Excess probes get HTTP 503 before any datagram is sent; the cap is
+      # per neighbour, so a full primary path never blocks backup probes.
+      PROBE_MAX_INFLIGHT: "8"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"]
       interval: 5s
